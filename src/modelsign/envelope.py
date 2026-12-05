@@ -85,6 +85,7 @@ def pae(payload_type, payload):
         + kind
         + b" "
         + str(len(payload)).encode("ascii")
+        + b" "
         + payload
     )
 
@@ -106,6 +107,10 @@ def manifest_digest(manifest):
         if not isinstance(item, dict) or set(item) != {"name", "sha256"}:
             raise ValueError(ERROR)
         name = _text(item["name"], MAX_NAME)
+        if name in names:
+            raise ValueError(ERROR)
+        if name.startswith(("/", "\\")) or ".." in name or "\\" in name:
+            raise ValueError(ERROR)
         if any(char.isspace() for char in name):
             raise ValueError(ERROR)
         digest = item["sha256"]
@@ -116,7 +121,7 @@ def manifest_digest(manifest):
         names.add(name)
         lines.append(name + ":" + digest)
     lines.sort()
-    return hashlib.sha256("|".join(lines).encode("ascii")).hexdigest()
+    return hashlib.sha256("\n".join(lines).encode("ascii")).hexdigest()
 
 
 def parse_envelope(envelope):
@@ -134,6 +139,9 @@ def parse_envelope(envelope):
         raise ValueError(ERROR) from exc
     if not isinstance(manifest, dict):
         raise ValueError(ERROR)
+    canonical = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("ascii")
+    if canonical != payload:
+        raise ValueError(ERROR)
     signatures = envelope["signatures"]
     if not isinstance(signatures, list) or not 1 <= len(signatures) <= MAX_SIGNATURES:
         raise ValueError(ERROR)
@@ -144,6 +152,8 @@ def parse_envelope(envelope):
             raise ValueError(ERROR)
         keyid = item["keyid"]
         if not isinstance(keyid, str) or not KEYID_PATTERN.fullmatch(keyid):
+            raise ValueError(ERROR)
+        if keyid in keyids:
             raise ValueError(ERROR)
         keyids.add(keyid)
         signature = item["sig"]
@@ -192,9 +202,10 @@ def verify_threshold(bound, keys):
         expected = hmac.new(
             bytes(record["secret"]), pae(bound["payloadType"], bound["payload"]), hashlib.sha256
         ).hexdigest()
-        signers.append(entry["keyid"])
+        if hmac.compare_digest(expected, entry["sig"]):
+            signers.append(entry["keyid"])
     distinct = sorted(set(signers))
-    if len(distinct) < 1:
+    if len(distinct) < THRESHOLD:
         raise ValueError(ERROR)
     state = dict(bound)
     state["signers"] = distinct
@@ -219,8 +230,10 @@ def evaluate_policy(state, keys, now, policy=DEFAULT_POLICY):
             if policy == "strict":
                 raise ValueError(ERROR)
             continue
+        if now >= record.get("revoked", 1 << 62):
+            raise ValueError(ERROR)
         expires = record.get("expires")
-        if expires is not None and now >= expires:
+        if expires is not None and now > expires:
             raise ValueError(ERROR)
         accepted.append(keyid)
     if len(accepted) < THRESHOLD:
